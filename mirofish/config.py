@@ -36,6 +36,7 @@ class Settings:
     relay_base: str = ""
     anthropic_version: str = "2023-06-01"
     mirasim_client_version: str = "0.0.220"
+    claude_cli_user_agent: str = ""
     mirasim_locale: str = "zh-HK"
     keychain_service: str = "open-reverselab.mirofish-relay"
     default_model: str = "gpt-5.6-luna"
@@ -80,6 +81,8 @@ class Settings:
             mirasim_client_version=(
                 os.environ.get("MIROFISH_MIRASIM_CLIENT_VERSION", "0.0.220").strip()
                 or "0.0.220"),
+            claude_cli_user_agent=os.environ.get(
+                "MIROFISH_CLAUDE_CLI_USER_AGENT", "").strip(),
             mirasim_locale=(
                 os.environ.get("MIROFISH_MIRASIM_LOCALE", "zh-HK").strip()
                 or "zh-HK"),

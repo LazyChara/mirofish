@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -40,6 +41,17 @@ CLAUDE_AGENT_SYSTEM_MARKER = (
     "You are a Claude agent, built on Anthropic's Claude Agent SDK."
 )
 
+# Anthropic caches a prompt prefix only when the request marks it, and the
+# marker has to survive whatever protocol the caller spoke. A gateway that
+# translates Codex Responses or OpenAI Chat into Anthropic Messages cannot
+# carry one over, because neither source protocol has the concept, so every
+# relayed turn is billed as a full cache miss. Restore the breakpoints here,
+# where all three ingress protocols have already converged on Messages.
+_CACHE_CONTROL = {"type": "ephemeral"}
+# Anthropic only caches prefixes past a model-dependent minimum; below it a
+# breakpoint costs a write and never pays it back.
+_MIN_CACHEABLE_CHARS = 2048
+
 # The product relay preserves the Claude/Anthropic client fingerprint while
 # replacing caller credentials and adding its own relay metadata/signature.
 # Keep this list deliberately narrow so local proxy keys and cookies can never
@@ -56,6 +68,20 @@ _FORWARDED_MESSAGE_HEADERS = {
 _FORWARDED_MESSAGE_PREFIXES = ("x-stainless-",)
 _DROPPED_ANTHROPIC_BETAS = {"oauth-2025-04-20"}
 _MAX_FORWARDED_HEADER_VALUE = 8192
+# The Mirasim desktop client spawns the real Claude Code CLI, which builds its
+# own user-agent as ``<version> (external, ${CLAUDE_CODE_ENTRYPOINT})`` and
+# emits the matching ``x-stainless-*`` set, so upstream only ever sees a CLI
+# fingerprint. A caller that speaks Anthropic through some other stack (an API
+# gateway's ``httpx``, for example) would leak an identity the product never
+# produces, so a non-CLI user-agent is replaced with the CLI shape. A caller
+# that already presents a CLI user-agent knows its own build better than this
+# relay does and is forwarded unchanged.
+_CLI_USER_AGENT_PREFIX = "claude-cli/"
+DEFAULT_CLAUDE_CLI_USER_AGENT = "claude-cli/2.1.241 (external, mirasim)"
+# Real installs differ by machine, so the arch/runtime pair is derived per
+# account rather than being one shared constant.
+_STAINLESS_ARCHES = ("arm64", "x64")
+_STAINLESS_RUNTIME_VERSIONS = ("v20.19.0", "v22.14.0", "v24.19.0")
 
 logger = logging.getLogger("mirofish.upstream")
 
@@ -64,7 +90,9 @@ def _forwarded_message_headers(headers: Optional[Mapping[str, str]]) -> dict[str
     """Copy only non-secret Claude SDK fingerprint headers.
 
     The official client removes the obsolete OAuth beta token before relaying,
-    but otherwise preserves the SDK's beta/version/user-agent metadata.
+    but otherwise preserves the SDK's beta/version metadata. The user-agent and
+    the ``x-stainless-*`` set are produced by the relay itself, matching what
+    the spawned CLI would have sent.
     """
     forwarded: dict[str, str] = {}
     for raw_name, raw_value in (headers or {}).items():
@@ -240,6 +268,67 @@ def _claude_compatible_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return {**payload, "system": prepared_system}
 
 
+def _has_cache_control(payload: dict[str, Any]) -> bool:
+    """True when the caller manages its own cache breakpoints."""
+    def scan(value: Any) -> bool:
+        if isinstance(value, dict):
+            return "cache_control" in value or any(scan(v) for v in value.values())
+        if isinstance(value, list):
+            return any(scan(item) for item in value)
+        return False
+
+    return scan(payload.get("system")) or scan(payload.get("messages"))
+
+
+def _cacheable_blocks(content: Any) -> Optional[list[dict[str, Any]]]:
+    """Normalize content into a block list a breakpoint can attach to."""
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}] if content else None
+    if isinstance(content, list) and content:
+        return content if all(isinstance(item, dict) for item in content) else None
+    return None
+
+
+def _big_enough(blocks: list[dict[str, Any]]) -> bool:
+    return len(json.dumps(blocks, ensure_ascii=False)) >= _MIN_CACHEABLE_CHARS
+
+
+def _with_cache_breakpoints(payload: dict[str, Any]) -> dict[str, Any]:
+    """Mark the system prompt and the last user turn as cacheable.
+
+    Requests that already carry breakpoints are returned untouched, so an
+    official Claude client keeps full control of its own cache strategy.
+    """
+    if _has_cache_control(payload):
+        return payload
+    result = dict(payload)
+    remaining = 2
+
+    system_blocks = _cacheable_blocks(result.get("system"))
+    if system_blocks and _big_enough(system_blocks):
+        blocks = [dict(block) for block in system_blocks]
+        blocks[-1]["cache_control"] = dict(_CACHE_CONTROL)
+        result["system"] = blocks
+        remaining -= 1
+
+    messages = result.get("messages")
+    if remaining and isinstance(messages, list) and messages:
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if not isinstance(message, dict) or message.get("role") != "user":
+                continue
+            blocks = _cacheable_blocks(message.get("content"))
+            if not blocks or not _big_enough(blocks):
+                break
+            blocks = [dict(block) for block in blocks]
+            blocks[-1]["cache_control"] = dict(_CACHE_CONTROL)
+            updated = dict(message)
+            updated["content"] = blocks
+            result["messages"] = [*messages[:index], updated, *messages[index + 1:]]
+            break
+    return result
+
+
 @dataclass
 class _DeviceTicket:
     value: str
@@ -346,8 +435,27 @@ class Upstream:
             self._signers[alias] = signer
         return signer
 
+    def _client_fingerprint(self, alias: str) -> dict[str, str]:
+        """The CLI's own header set, with host details derived per account.
+
+        The CLI version stays as shipped; only the machine-dependent values
+        vary, so each account looks like the same CLI on its own host and stays
+        stable across restarts.
+        """
+        digest = hashlib.sha256(("mirofish-client:" + alias).encode("utf-8")).digest()
+        return {
+            "x-app": "cli",
+            "x-stainless-lang": "js",
+            "x-stainless-runtime": "node",
+            "x-stainless-os": "Linux",
+            "x-stainless-arch": _STAINLESS_ARCHES[digest[0] % len(_STAINLESS_ARCHES)],
+            "x-stainless-runtime-version":
+                _STAINLESS_RUNTIME_VERSIONS[digest[1] % len(_STAINLESS_RUNTIME_VERSIONS)],
+            "x-stainless-retry-count": "0",
+        }
+
     def _message_request_headers(
-            self, request_headers: Optional[Mapping[str, str]],
+            self, alias: str, request_headers: Optional[Mapping[str, str]],
             session_id: str, call_id: str, probe: bool) -> dict[str, str]:
         headers = _forwarded_message_headers(request_headers)
         headers.setdefault("accept", "application/json")
@@ -358,6 +466,13 @@ class Upstream:
             headers["accept-encoding"] = "identity"
             headers["x-mirasim-probe"] = "usage"
             return headers
+        if not headers.get("user-agent", "").startswith(_CLI_USER_AGENT_PREFIX):
+            # Not an official CLI caller: present the CLI shape instead of
+            # leaking the caller's own stack upstream.
+            headers["user-agent"] = (self.settings.claude_cli_user_agent
+                                     or DEFAULT_CLAUDE_CLI_USER_AGENT)
+            for name, value in self._client_fingerprint(alias).items():
+                headers.setdefault(name, value)
         headers.update({
             "x-mirasim-session": session_id or "mirofish_" + str(uuid.uuid4()),
             "x-mirasim-agent": "claude",
@@ -521,7 +636,7 @@ class Upstream:
         extra_headers: Optional[dict[str, str]] = None
         if path in (MESSAGES_PATH, COUNT_TOKENS_PATH):
             extra_headers = self._message_request_headers(
-                request_headers, session_id, str(uuid.uuid4()), probe)
+                alias, request_headers, session_id, str(uuid.uuid4()), probe)
             if beta:
                 url_path += "?beta=true"
         for attempt in range(2):
@@ -547,11 +662,11 @@ class Upstream:
                        session_id: str = "", beta: bool = False,
                        probe: bool = False) -> tuple[dict[str, Any], dict[str, str]]:
         """Buffered (non-stream) Messages call with ticket/signature retry."""
-        payload = _claude_compatible_payload(payload)
+        payload = _with_cache_breakpoints(_claude_compatible_payload(payload))
         request_body = _json_bytes(payload)
         url_path = MESSAGES_PATH + ("?beta=true" if beta else "")
         extra_headers = self._message_request_headers(
-            request_headers, session_id, str(uuid.uuid4()), probe)
+            alias, request_headers, session_id, str(uuid.uuid4()), probe)
         for attempt in range(2):
             response = await self._signed_relay_response(
                 alias, "POST", MESSAGES_PATH, request_body, proxy_url,
@@ -586,11 +701,11 @@ class Upstream:
         Returns after upstream status/headers are known, so proxy rotation can
         still happen on connect failure; the body streams afterwards.
         """
-        payload = _claude_compatible_payload(payload)
+        payload = _with_cache_breakpoints(_claude_compatible_payload(payload))
         request_body = _json_bytes(payload)
         url_path = MESSAGES_PATH + ("?beta=true" if beta else "")
         extra_headers = self._message_request_headers(
-            request_headers, session_id, str(uuid.uuid4()), probe)
+            alias, request_headers, session_id, str(uuid.uuid4()), probe)
         for attempt in range(2):
             response = await self._signed_relay_response(
                 alias, "POST", MESSAGES_PATH, request_body, proxy_url,
